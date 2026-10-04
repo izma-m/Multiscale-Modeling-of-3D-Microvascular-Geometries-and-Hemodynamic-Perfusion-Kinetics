@@ -1,0 +1,180 @@
+function automated_microvascular_tree()
+    % Global variables to accumulate graph data during recursive branching
+    global nodes edges R_um L_um
+    nodes = []; edges = []; R_um = []; L_um = [];
+    
+    %% 1. GENERATE FRACTAL ARCHITECTURE
+    % Initial root trunk parameters
+    start_point = [0, 0, 0];
+    init_dir = [1, 0, 0]; % Grow along X-axis
+    init_radius = 25;     % Starting arteriole radius in microns
+    init_length = 150;    % Trunk length in microns
+    max_generations = 5;  % 2^5 = 32 terminal branches
+    
+    % Add the very first node
+    nodes = start_point;
+    
+    % Kick off recursive fractal generation
+    generate_branch(1, init_dir, init_radius, init_length, 1, max_generations);
+    
+    num_nodes = size(nodes, 1);
+    num_edges = size(edges, 1);
+    
+    %% 2. FUNCTIONAL REALISM: Fåhræus–Lindqvist Blood Viscosity
+    R = R_um * 1e-4; % um to cm
+    L = L_um * 1e-4; % um to cm
+    mu_plasma = 0.012; 
+    H_d = 0.45; 
+    
+    mu = zeros(num_edges, 1);
+    for i = 1:num_edges
+        D_um = 2 * R_um(i);
+        eta_rel = 1 + (1.8 - 1)*H_d + 0.5 * exp(-0.05 * D_um); 
+        mu(i) = mu_plasma * eta_rel;
+    end
+    K = (pi .* R.^4) ./ (8 .* mu .* L);
+
+    %% 3. MATRIX ASSEMBLY
+    A = zeros(num_nodes, num_nodes);
+    b = zeros(num_nodes, 1); 
+
+    for e = 1:num_edges
+        n1 = edges(e, 1); n2 = edges(e, 2);
+        A(n1, n2) = A(n1, n2) - K(e);
+        A(n2, n1) = A(n2, n1) - K(e);
+        A(n1, n1) = A(n1, n1) + K(e);
+        A(n2, n2) = A(n2, n2) + K(e);
+    end
+
+    %% 4. AUTOMATED BOUNDARY CONDITIONS
+    mmHg_to_Barye = 1333.22; 
+    P_in  = 60 * mmHg_to_Barye; % Higher pressure at main arteriole input 
+    P_out = 18 * mmHg_to_Barye;  
+    
+    % Find leaf nodes (outlets) by identifying nodes with only 1 connecting edge
+    % excluding the global inlet (Node 1)
+    edge_counts = zeros(num_nodes, 1);
+    for e = 1:num_edges
+        edge_counts(edges(e,1)) = edge_counts(edges(e,1)) + 1;
+        edge_counts(edges(e,2)) = edge_counts(edges(e,2)) + 1;
+    end
+    
+    inlet_node = 1;
+    outlet_nodes = find(edge_counts == 1 & (1:num_nodes)' ~= inlet_node);
+    boundary_nodes = [inlet_node; outlet_nodes];
+
+    for n = boundary_nodes'
+        A(n, :) = 0; A(n, n) = 1; 
+    end
+    b(inlet_node) = P_in;
+    b(outlet_nodes) = P_out;
+
+    %% 5. MATRIX SOLVER
+    P_sol = A \ b; 
+    P_mmHg = P_sol / mmHg_to_Barye;
+
+    %% 6. HIGH-FIDELITY 3D VISUALIZATION
+    figure('Color', [0.05 0.05 0.08]); % Ultra dark background
+    hold on; grid on; box on;
+    
+    % Render 3D cylindrical vessels
+    for e = 1:num_edges
+        n1 = edges(e, 1); n2 = edges(e, 2);
+        p1 = nodes(n1, :); p2 = nodes(n2, :);
+        
+        v = p2 - p1; mag = norm(v); v_norm = v / mag;
+        [X, Y, Z] = cylinder(R_um(e), 12);
+        Z = Z * mag; 
+        
+        z_axis = [0, 0, 1]; rot_axis = cross(z_axis, v_norm);
+        if norm(rot_axis) == 0
+            R_mat = eye(3); if v_norm(3) < 0, R_mat = -R_mat; end
+        else
+            rot_axis = rot_axis / norm(rot_axis);
+            theta = acos(dot(z_axis, v_norm));
+            K_mat = [0, -rot_axis(3), rot_axis(2); rot_axis(3), 0, -rot_axis(1); -rot_axis(2), rot_axis(1), 0];
+            R_mat = eye(3) + sin(theta)*K_mat + (1-cos(theta))*(K_mat^2);
+        end
+        
+        for i = 1:size(X,1)
+            for j = 1:size(X,2)
+                pt = [X(i,j); Y(i,j); Z(i,j)]; rot_pt = R_mat * pt;
+                X(i,j) = rot_pt(1) + p1(1); Y(i,j) = rot_pt(2) + p1(2); Z(i,j) = rot_pt(3) + p1(3);
+            end
+        end
+        C_data = repmat([P_mmHg(n1); P_mmHg(n2)], 1, size(X,2));
+        surf(X, Y, Z, C_data, 'EdgeColor', 'none', 'FaceColor', 'interp');
+    end
+    
+    % Render sphere junctions
+    [sx, sy, sz] = sphere(12);
+    for n = 1:num_nodes
+        % Spheres adapt dynamically to the localized scale of the node pressure
+        surf(sx*3 + nodes(n,1), sy*3 + nodes(n,2), sz*3 + nodes(n,3), ...
+             ones(size(sx))*P_mmHg(n), 'EdgeColor', 'none', 'FaceColor', 'interp');
+    end
+    
+    %% 7. VISUAL FINISHING STYLES
+    ax = gca; ax.Color = [0.05 0.05 0.08]; ax.GridColor = [0.3 0.3 0.3];
+    ax.XColor = 'w'; ax.YColor = 'w'; ax.ZColor = 'w';
+    
+    camlight('headlight'); camlight('left'); lighting gouraud; material shiny;
+    cb = colorbar; cb.Color = 'w';
+    ylabel(cb, 'Perfusion Pressure (mmHg)', 'Color', 'w');
+    colormap(jet(512)); caxis([18 60]);
+    
+    title('Automated Fractal Microvascular Network Mesh', 'Color', 'w', 'FontSize', 14);
+    xlabel('X Space (\mu m)'); ylabel('Y Space (\mu m)'); zlabel('Z Space (\mu m)');
+    view(50, 20); axis equal; hold off;
+end
+
+%% RECURSIVE BRANCH GENERATION FUNCTION
+function generate_branch(parent_node_idx, dir, radius, length, current_gen, max_gen)
+    global nodes edges R_um L_um
+    
+    % Calculate end coordinates for the current branch
+    p_start = nodes(parent_node_idx, :);
+    p_end = p_start + dir * length;
+    
+    % Append new node to global matrix
+    nodes = [nodes; p_end];
+    new_node_idx = size(nodes, 1);
+    
+    % Log structural connection arrays
+    edges = [edges; parent_node_idx, new_node_idx];
+    R_um = [R_um; radius];
+    L_um = [L_um; length];
+    
+    % Base stopping condition
+    if current_gen >= max_gen
+        return;
+    end
+    
+    % Murray's Law scaling exponent calculation (approx 0.79 branch contraction ratio)
+    r_daughter = radius * (0.5)^(1/3); 
+    l_daughter = length * 0.85; % Vessels shorten as they branch outward
+    
+    % Generate 3D branching deviations using a localized perpendicular coordinate framework
+    if abs(dir(3)) < 0.9
+        ortho1 = cross(dir, [0, 0, 1]);
+    else
+        ortho1 = cross(dir, [0, 1, 0]);
+    end
+    ortho1 = ortho1 / norm(ortho1);
+    ortho2 = cross(dir, ortho1);
+    
+    % Define specific spatial branch divergence angles (30 to 45 degrees)
+    theta = deg2rad(35 + randn()*5); 
+    
+    % Generate Branch Angle 1
+    dir1 = dir * cos(theta) + ortho1 * sin(theta);
+    dir1 = dir1 / norm(dir1);
+    
+    % Generate Branch Angle 2 (Branching out to opposite plane)
+    dir2 = dir * cos(theta) - ortho1 * sin(theta) + ortho2 * sin(deg2rad(15*randn()));
+    dir2 = dir2 / norm(dir2);
+    
+    % Recursively build child nodes
+    generate_branch(new_node_idx, dir1, r_daughter, l_daughter, current_gen + 1, max_gen);
+    generate_branch(new_node_idx, dir2, r_daughter, l_daughter, current_gen + 1, max_gen);
+end
